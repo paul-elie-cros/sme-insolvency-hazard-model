@@ -1,0 +1,1540 @@
+---
+title: "Scoring Project"
+author: "Maximilian Rosig, Paul Cros, Santiago Torres, Antonio Soria"
+format:
+  html:
+    toc: true
+    embed-resources: true
+editor: visual
+---
+
+## 0. Introduction
+
+**Goal**: to predict which French SMEs will open insolvency proceedings within a horizon $h$, using only the accounts they had made public at the time, and to see if the state of the economy (interest rates, business cycle) makes those predictions better.
+
+- **Main topic (B)**: macro data and a hazard model.
+- **Extension (C)**: rating scale and calibration.
+
+**Population**: French SMEs that are commercial companies (SARL, SAS, SA...): the firms that publish their accounts, and whose ratios exist and can be compared.
+
+**Data**:
+
+- **Failures (Y)**: the BODACC, where every opening of an insolvency procedure is published
+- **Accounts (X)**: the INPI ratio file, one row per filing of annual accounts
+- **Firm characteristics**: the Sirene file (creation date, legal form, sector)
+
+**Scope**: the model can only score firms that publish their accounts. About two thirds of the failing companies have no accounts in the file (see 2.3).
+
+## 1. Setup and data
+
+Libraries, the functions of `starter_data.R` (our guide to the known problems of the data), and the data folders:
+
+```{r}
+library(arrow)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(lubridate)
+library(purrr)
+library(ggplot2)
+library(xml2)
+library(archive)
+library(xgboost)
+library(ROCR)
+library(DescTools)
+library(glmnet)
+library(Matrix)
+
+source("failures_data/starter/starter_data.R")
+
+data_dir <- "failures_data"
+processed_dir <- "data_processed"
+dir.create(processed_dir, showWarnings = FALSE)
+```
+
+### 1.1 Failures (Y)
+
+**Source**: BODACC
+
+A firm fails when a court opens an insolvency procedure for it (safeguard, reorganisation or liquidation).
+
+`read_bodacc_xml()` reads one daily file of the BODACC. We read all of them, from 2008 to 2026 (around 4,700), and save the result as one saved copy, since reading the files takes a long time. We drop two long text columns that we do not need, and `possibly()` skips a damaged file instead of stopping the whole loop.
+
+```{r}
+bodacc_dir <- file.path(processed_dir, "bodacc")
+bodacc_file <- file.path(bodacc_dir, "bodacc_2008_2026.parquet")
+
+if (!file.exists(bodacc_file)) {
+  bodacc_files <- list.files(file.path(data_dir, "bodacc_taz_all"),
+                             pattern = "\\.taz$", recursive = TRUE, full.names = TRUE)
+  read_bodacc_safely <- possibly(read_bodacc_xml, otherwise = NULL)
+
+  announcements_raw <- map(bodacc_files, read_bodacc_safely, .progress = TRUE) %>%
+    list_rbind() %>%
+    select(-activite, -complementJugement)
+
+  dir.create(bodacc_dir, showWarnings = FALSE)
+  write_parquet(announcements_raw, bodacc_file)
+}
+```
+
+`read_bodacc()` reads the saved copy and cleans it: it keeps the original announcements only (not the corrections and cancellations), repairs the labels that lost their accents, cleans the SIREN, and creates `date`, the judgment date.
+
+The judgments are in French: we add their English name (`judgment`) with the translation table of the starter file (`bodacc_judgments_fr_en.csv`).
+
+As in the starter file, a failure is the **first** opening judgment of a firm (liquidation, reorganisation, safeguard or other opening, the list `opening_natures`).
+
+```{r}
+announcements <- read_bodacc(dir = bodacc_dir)
+
+judgments <- read.csv("failures_data/starter/tables/bodacc_judgments_fr_en.csv",
+                      colClasses = "character", encoding = "UTF-8") %>%
+  distinct(nature = nature_fr, judgment = nature_en)
+
+openings <- announcements %>%
+  filter(nature %in% opening_natures, !is.na(siren), !is.na(date)) %>%
+  left_join(judgments, by = "nature") %>%
+  mutate(procedure = case_when(
+    str_detect(judgment, "liquidation") ~ "liquidation",
+    str_detect(judgment, "reorganisation") ~ "reorganisation",
+    str_detect(judgment, "safeguard") ~ "safeguard",
+    TRUE ~ "other opening"))
+
+failures <- openings %>%
+  arrange(siren, date) %>%
+  distinct(siren, .keep_all = TRUE) %>%
+  select(siren, date_failure = date, procedure)
+
+count(failures, procedure)
+```
+
+### 1.2 Accounts (X)
+
+Source: INPI
+
+One row per filing for full `C`, simplified `S` and consolidated `K` accounts. `read_ratios()` fixes its known problems:
+
+- confidential income statements have turnover, gross margin, EBE and EBIT at 0: set to missing, `NA`
+- `equity_share`: for simplified accounts, `autonomie_financiere` is the debt share, so the equity share is taken from it
+- when a firm has two filings for the same closing date, only one is kept (the full accounts first, then the consolidated, then the simplified ones)
+
+The columns of the file have French names. We translate them into English:
+
+```{r}
+accounts <- read_ratios() %>%
+  rename(closing_date = date_cloture_exercice,
+         account_type = type_bilan,
+         turnover = chiffre_d_affaires,
+         gross_margin = marge_brute,
+         net_income = resultat_net,
+         debt_to_equity = taux_d_endettement,
+         liquidity = ratio_de_liquidite,
+         asset_newness = ratio_de_vetuste,
+         financial_autonomy = autonomie_financiere,
+         wcr_pct_turnover = poids_bfr_exploitation_sur_ca,
+         wcr_days = poids_bfr_exploitation_sur_ca_jours,
+         interest_cover = couverture_des_interets,
+         caf_pct_turnover = caf_sur_ca,
+         repayment_capacity = capacite_de_remboursement,
+         ebe_margin = marge_ebe,
+         pretax_margin = resultat_courant_avant_impots_sur_ca,
+         inventory_days = rotation_des_stocks_jours,
+         customer_days = credit_clients_jours,
+         supplier_days = credit_fournisseurs_jours) %>%
+  mutate(closing_date = as.Date(closing_date),
+         closing_year = year(closing_date))
+```
+
+### 1.3 Firm characteristics
+
+**Source**: Sirene
+
+One row per legal unit (*unité légale* includes both single firms and associations of them). We read only the columns we need, for the firms in the accounts or in the failures, and add the English names of the legal form (`legal_form`) and of the sector (`sector`, the NAF section: one letter, for example F = construction) with the translation tables of the starter file:
+
+```{r}
+firms <- open_dataset(file.path(data_dir, "sirene", "StockUniteLegale_utf8.parquet")) %>%
+  select(siren, dateCreationUniteLegale, categorieJuridiqueUniteLegale,
+         activitePrincipaleUniteLegale, categorieEntreprise) %>%
+  filter(siren %in% unique(c(accounts$siren, failures$siren))) %>%
+  collect() %>%
+  transmute(siren,
+            creation_date = as.Date(dateCreationUniteLegale),
+            legal_form_code = as.character(categorieJuridiqueUniteLegale),
+            naf_code = activitePrincipaleUniteLegale,
+            firm_category = categorieEntreprise)
+
+legal_forms <- read.csv("failures_data/starter/tables/legal_forms_fr_en.csv",
+                        colClasses = "character") %>%
+  filter(level == "3") %>%
+  select(legal_form_code = code, legal_form = family_en)
+
+naf_table <- read.csv("failures_data/starter/tables/naf_rev2_fr_en.csv",
+                      colClasses = "character")
+
+naf_sections <- naf_table %>%
+  filter(level == "5 sub-class") %>%
+  select(naf_code = code, naf_section = section)
+
+sector_names <- naf_table %>%
+  filter(level == "1 section") %>%
+  select(naf_section = code, sector = label_en)
+
+firms <- firms %>%
+  left_join(legal_forms, by = "legal_form_code") %>%
+  left_join(naf_sections, by = "naf_code") %>%
+  left_join(sector_names, by = "naf_section")
+```
+
+## 2. Exploratory data analysis
+
+### 2.1 Failures
+
+Is any year of the BODACC missing (1 missing year = 250 missing daily files)? Also: how often is the judgment date missing or wrong, so that the publication date (a few days or weeks later) is used instead?
+
+```{r}
+announcements %>%
+  group_by(year = year(date_publication)) %>%
+  summarise(daily_files = n_distinct(parution),
+            announcements = n(),
+            dated_by_publication = mean(is.na(date_judgment) | date != date_judgment))
+```
+
+How often does a firm have more than one opening (number of firms by number of openings)?
+
+```{r}
+openings %>%
+  count(siren, name = "openings_per_firm") %>%
+  count(openings_per_firm)
+```
+
+### 2.2 Accounts
+
+How many filings of each type, and of each closing year?
+
+```{r}
+count(accounts, account_type)
+
+accounts %>%
+  group_by(closing_year) %>%
+  summarise(filings = n(),
+            share_full = mean(account_type == "C"),
+            share_confidential = mean(confidential)) %>%
+  print(n = Inf)
+```
+
+### 2.3 Timing: Filing Delay and Horizon
+
+We do not know exactly when accounts became public. By law, accounts are approved within 6 months of the closing date and filed within 1 month after. Months between closing and filing:
+
+```{r}
+filings <- list.files(file.path(data_dir, "inpi_api"), pattern = "\\.json$", full.names = TRUE) %>%
+  map(parse_inpi_attachments) %>%
+  list_rbind() %>%
+  distinct(siren, closing, filed, type_bilan) %>%
+  mutate(months_to_file = as.numeric(filed - closing) / 30.44)
+
+filings
+mean(filings$months_to_file <= 7)
+```
+
+Failing firms often stop filing or file late, so a short horizon loses failures. So we look at the gap between the judgment of a failing firm and its **last accounts available** at that date (closed and already public), for the failures from 2018 on (the accounts start in 2016, so a firm that failed earlier would look as if it had no accounts, just because the file does not go back far enough). `public_gap_months()` gives this gap for a given filing:
+
+```{r}
+failures_recent <- failures %>% filter(year(date_failure) >= 2018)
+
+accounts_before_failure <- failures_recent %>%
+  inner_join(accounts %>% select(siren, closing_date), by = "siren") %>%
+  filter(closing_date < date_failure)
+
+failing_firms_with_accounts <- accounts_before_failure %>% distinct(siren, date_failure)
+
+public_gap_months <- function(delay_months) {
+  accounts_before_failure %>%
+    filter(closing_date %m+% months(delay_months) < date_failure) %>%
+    group_by(siren, date_failure) %>%
+    summarise(last_public_closing = max(closing_date), .groups = "drop") %>%
+    right_join(failing_firms_with_accounts, by = c("siren", "date_failure")) %>%
+    mutate(gap = as.numeric(date_failure - last_public_closing) / 30.44) %>%
+    pull(gap)
+}
+
+gaps <- public_gap_months(7)
+summary(gaps)
+
+ggplot(tibble(gap = gaps), aes(x = gap)) +
+  geom_histogram(binwidth = 3, boundary = 0) +
+  scale_x_continuous(limits = c(0, 72), breaks = seq(0, 72, 12))
+```
+
+Some failing firms simply don't have any accounts in the file (can't be used independently of the horizon). How many, among the commercial companies (our population)?
+
+```{r}
+failures_recent %>%
+  left_join(firms %>% select(siren, legal_form_code), by = "siren") %>%
+  filter(str_starts(legal_form_code, "5")) %>%
+  summarise(failing_companies = n(),
+            share_without_accounts = mean(!(siren %in% failing_firms_with_accounts$siren)))
+```
+
+For each horizon $h$, the failing firms included are the ones whose last public accounts closed less than $h$ months before they failed.
+
+![](images/horizon_diagram.png){fig-align="center" width="350"}
+
+Which accounts count as public depends on the filing day we assume (7 months). So we also compute the shares of firms that would be included with 6 (accounts filed right after they are approved) and 9 months (accounts filed late); if they barely change then the assumption is not consequential towards the result:
+
+```{r}
+share_kept <- function(gaps, horizon) sum(gaps <= horizon, na.rm = TRUE) / length(gaps)
+
+horizons <- c(12, 18, 24, 30, 36, 48)
+gaps_delay_6 <- public_gap_months(6)
+gaps_delay_9 <- public_gap_months(9)
+
+horizon_table <- tibble(horizon_months = horizons,
+                        delay_6 = sapply(horizons, function(h) share_kept(gaps_delay_6, h)),
+                        delay_7 = sapply(horizons, function(h) share_kept(gaps, h)),
+                        delay_9 = sapply(horizons, function(h) share_kept(gaps_delay_9, h)))
+horizon_table
+
+ggplot(horizon_table, aes(x = horizon_months, y = delay_7)) +
+  geom_line() + geom_point() +
+  scale_x_continuous(breaks = horizons) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::label_percent()) +
+  labs(y = "share of failures kept")
+```
+
+### 2.4 Population
+
+The project is about SMEs. Sirene distinguishes them: (SME, mid or large). But the category is not historical: INSEE recomputes it each year from recent data, and only when it is possible to do so. A firm that has closed, often because it failed, frequently has no category any more. If that is the case, keeping only the PMEs as reported by Sirene would throw away some valuable failing firms. Is the category missing more often for the firms that failed? If so, using the Sirene PME categorisation would remove a larger amount of the failing firms than the others:
+
+```{r}
+firms %>%
+  filter(siren %in% accounts$siren) %>%
+  group_by(failed = siren %in% failures$siren) %>%
+  summarise(firms = n(),
+            share_category_missing = mean(is.na(firm_category)),
+            share_sector_missing = mean(is.na(naf_section)),
+            share_creation_date_missing = mean(is.na(creation_date)))
+```
+
+Share of firms that failed (at any time) by category, legal form and sector (only firms with existing accounts are considered):
+
+```{r}
+firms_with_accounts <- firms %>%
+  filter(siren %in% accounts$siren) %>%
+  mutate(failed = siren %in% failures$siren)
+
+firms_with_accounts %>%
+  group_by(firm_category) %>%
+  summarise(firms = n(), share_failed = mean(failed))
+
+firms_with_accounts %>%
+  group_by(legal_form) %>%
+  summarise(firms = n(), share_failed = mean(failed)) %>%
+  arrange(desc(firms))
+
+firms_with_accounts %>%
+  group_by(naf_section, sector) %>%
+  summarise(firms = n(), share_failed = mean(failed), .groups = "drop")
+```
+
+### 2.5 Key Findings and Decisions
+
+**Failures**
+
+- No year of the BODACC is missing (up to October 2026), and almost all announcements have a credible judgment date. We date failures by their judgment date.
+- Few firms have more than one opening: we keep the **first** one.
+
+**Accounts**
+
+- We drop the consolidated accounts (`account_type` = `K`): they describe groups, whose firms already file their own accounts.
+- The file really starts with the closing year 2016. The filings closed before are late filings or errors: we keep the **closing years from 2016**.
+
+**Timing**
+
+- By law, accounts are approved within 6 months of closing and filed within the following month, so they are considered **public 7 months after closing**. Using a delay of 6 or 9 months barely changes the share of failures kept so this assumption does not move the results in a significant way.
+- **The horizon:** a horizon of 12 months keeps only about 10% of the failing firms with accounts. The rate at which the share of failing firms kept increases with the horizon is progressively slower (+35% -\> +19% -\> +12%). We take **36 months**: it keeps about two thirds of the failures (against 57% at 30 months).
+- About two thirds of the failing commercial companies have no accounts in the file. As stated before, the model only covers firms that publish their accounts.
+
+**Population**
+
+- **SMEs**: the Sirene category is missing for 15% of the firms with accounts (and about as often for the firms that failed). Keeping only the PME would therefore throw away a large part of the data, failing firms included. So we measure the size with the accounts instead: a firm is an **SME if its turnover is below 50 million euros** (which is the EU / INSEE definition of an SME). IF the turnover is confidential, we keep the firm unless Sirene disagrees (lists it as medium or large).
+- We keep the **commercial companies** (legal form codes starting with 5: SARL, SAS, SA, ...), since other types follow other publishing rules, as stated before.
+- We drop **finance and insurance** (NAF section K) and **public administration** (section O), whose accounts do not mean the same thing, and the few firms with no sector or creation date.
+
+## 3. Data set
+
+**Structure**: one row per firm and per year (as in Shumway, 2001): one row = one filing, with its ratios as X. For each row:
+
+- `public_date`: the date its accounts became public (closing date + 7 months)
+- `window_end`: the end of the horizon (closing date + 36 months)
+- `Y = 1` if the firm fails between `public_date` and `window_end`, 0 otherwise
+
+From these dates, additionally:
+
+- rows whose firm failed before the accounts became public are dropped (the firm had already failed, so there is nothing left to predict)
+- rows whose window ends after the last BODACC date are dropped (we cannot know yet whether the firm failed or not)
+
+```{r}
+filing_delay_months <- 7
+horizon_months <- 36
+last_bodacc_date <- max(announcements$date_publication)
+
+firm_years <- accounts %>%
+  filter(account_type %in% c("C", "S"), closing_year >= 2016) %>%
+  mutate(public_date = closing_date %m+% months(filing_delay_months),
+         window_end = closing_date %m+% months(horizon_months)) %>%
+  left_join(failures %>% select(siren, date_failure), by = "siren") %>%
+  left_join(firms, by = "siren") %>%
+  filter(is.na(date_failure) | date_failure > public_date,
+         window_end <= last_bodacc_date) %>%
+  mutate(Y = as.integer(!is.na(date_failure) & date_failure <= window_end),
+         age_years = as.numeric(public_date - creation_date) / 365.25,
+         sme = case_when(!is.na(turnover) ~ turnover < 50e6,
+                         TRUE ~ !(firm_category %in% c("ETI", "GE")))) %>%
+  filter(sme,
+         str_starts(legal_form_code, "5"),
+         !(naf_section %in% c("K", "O")),
+         !is.na(naf_section), !is.na(creation_date))
+```
+
+The data set by closing year:
+
+```{r}
+firm_years %>%
+  group_by(closing_year) %>%
+  summarise(rows = n(), failures = sum(Y), failure_rate = mean(Y))
+
+firm_years %>%
+  group_by(closing_year) %>%
+  summarise(failure_rate = mean(Y)) %>%
+  ggplot(aes(x = closing_year, y = failure_rate)) +
+  geom_line() + geom_point() +
+  scale_y_continuous(limits = c(0, NA), labels = scales::label_percent())
+```
+
+The failure rate changes from one year to the next with the economy, which will be explored further in Topic B.
+
+With a horizon longer than one year, the windows of two consecutive filings overlap, so a failing firm can have `Y = 1` on more than one row (more than one year with `Y = 1`; e.g. if SPHA failed in April 2024, the 2021, 2022 and 2023 accounts show `Y = 1` ):
+
+```{r}
+firm_years %>%
+  filter(Y == 1) %>%
+  count(siren, name = "rows_with_Y1") %>%
+  count(rows_with_Y1)
+```
+
+We keep them because the information is not redundant, since each row gives a different set of warning signs of a firm who ended up failing. But the rows of the same firm are not independent, which the validation in 4.1 takes into account.
+
+Checking with SPHA (example of the starter file, opened procedure on 16 April 2024; turnover of 8,385,205 euros in 2022 in the starter file): its 2021 and 2022 accounts should have `Y = 1`, and its 2023 accounts should be gone.
+
+```{r}
+firm_years %>%
+  filter(siren == "502888522") %>%
+  select(closing_date, turnover, public_date, window_end, date_failure, Y)
+```
+
+## 4. Baseline
+
+**Baseline model**: logistic regression on the accounts and the firm characteristics only, with no macro data (the potential model that Topic B has to beat).
+
+```{r}
+auc_value <- function(scores, outcome) {
+  performance(prediction(scores, outcome), measure = "auc")@y.values[[1]]
+}
+```
+
+### 4.1 Training and testing sets
+
+We validate **through time**: the model is fitted on the closing years 2016 to 2020 and tested on 2021 to 2023 (2023 is partial: the windows of the accounts closed on 31 December 2023 after the last BODACC date, so it only has the firms that close their year before October). A random split would not make much sense since the rows of the same firm and of the same year would be on both sides. The test years include the rise in failures after the end of the Covid support, which makes it a demanding test: we rather have a slightly pessimistic test than an overly optimistic one.
+
+Two consequences of this:
+
+- **Overlap in time**: the windows of the 2020 accounts run until the end of 2023, so a firm failing in 2023 can have `Y = 1` both in training (2020 accounts) and in testing (2021 accounts). Fully separating the two sets would need a gap of three years, which would leave even fewer years. To avoid this, we also test on `testing_set_clean`, which doesn't include these firms: if the two test AUCs are close, the overlap is not relevant for the result.
+- **Folds by firm**: we use cross validation to measure, on the training set only, how well the model ranks firms it has not seen. We use 5 folds, and each firm is assigned to one fold with all its rows, to prevent the model being fitted with some rows from firm X and cross validated with some other rows of firm X, which are similar, and therefore would give an AUC higher than it should be.
+
+```{r}
+first_testing_year <- 2021
+
+training_set <- firm_years %>% filter(closing_year < first_testing_year)
+testing_set <- firm_years %>% filter(closing_year >= first_testing_year)
+
+failing_firms_training <- unique(training_set$siren[training_set$Y == 1])
+
+bind_rows(training = training_set %>% summarise(rows = n(), failure_rate = mean(Y)),
+          testing = testing_set %>% summarise(rows = n(), failure_rate = mean(Y)),
+          .id = "set")
+
+number_of_folds <- 5
+set.seed(123)
+firm_folds <- tibble(siren = unique(training_set$siren)) %>%
+  mutate(fold = sample(rep(1:number_of_folds, length.out = n())))
+```
+
+The testing years have a much higher failure rate (\~40% more). This is a demanding test mostly for the **level** of the predicted probabilities: **a model fitted on the training years will underestimate how many firms fail**. The **ranking (AUC) should be less affected, since it does not depend on how many firms fail, only on whether the failing ones get higher scores**. This is an important observation to carry forward.
+
+### 4.2 Variables
+
+**Candidate ratios**: the 14 ratios of the file, with `equity_share` in place of `financial_autonomy` (the debt share for simplified accounts, see 1.2). All the choices (which ratios to keep, where to cut extreme values, what to replace missing values with) are made on the training set only: looking at the testing set to make them would leak information about it into the model, and the test AUC would be overly optimistic.
+
+```{r}
+candidate_ratios <- c("equity_share", "debt_to_equity", "liquidity", "asset_newness",
+                      "wcr_pct_turnover", "wcr_days", "interest_cover", "caf_pct_turnover",
+                      "repayment_capacity", "ebe_margin", "pretax_margin", "inventory_days",
+                      "customer_days", "supplier_days")
+```
+
+Failure rate and share of missing ratios by type of accounts (full `C` or simplified `S`) and confidentiality (since confidential accounts hide the income statement and simplified accounts don't have any asset detail):
+
+```{r}
+training_set %>%
+  group_by(account_type, confidential) %>%
+  summarise(rows = n(), failure_rate = mean(Y), .groups = "drop")
+
+training_set %>%
+  group_by(accounts = paste(account_type, if_else(confidential, "confidential", "public"))) %>%
+  summarise(across(all_of(candidate_ratios), \(x) mean(!is.finite(x)))) %>%
+  pivot_longer(-accounts, names_to = "ratio", values_to = "share_missing") %>%
+  pivot_wider(names_from = accounts, values_from = share_missing)
+```
+
+AUC of each ratio used as a score (`auc_compare` is `pmax(auc, 1 - auc)`: below 0.5, a lower value is riskier), and failure rate by decile (the dashed line is average failing rate of the training set):
+
+```{r}
+auc_table <- tibble(ratio = candidate_ratios, auc = NA_real_)
+
+for (i in 1:length(candidate_ratios)) {
+  x <- training_set[[candidate_ratios[i]]]
+  ok <- is.finite(x)
+  auc_table$auc[i] <- auc_value(x[ok], training_set$Y[ok])
+}
+
+auc_table <- auc_table %>%
+  mutate(auc_compare = pmax(auc, 1 - auc)) %>%
+  arrange(desc(auc_compare))
+auc_table
+
+deciles <- map(candidate_ratios, function(r) {
+  tibble(ratio = r, value = training_set[[r]], Y = training_set$Y) %>%
+    filter(is.finite(value)) %>%
+    mutate(decile = ntile(value, 10)) %>%
+    group_by(ratio, decile) %>%
+    summarise(failure_rate = mean(Y), .groups = "drop")
+}) %>%
+  list_rbind()
+
+ggplot(deciles, aes(x = decile, y = failure_rate)) +
+  geom_line() + geom_point() +
+  geom_hline(yintercept = mean(training_set$Y), linetype = "dashed") +
+  facet_wrap(~ ratio, ncol = 4) +
+  scale_x_continuous(breaks = c(1, 5, 10)) +
+  scale_y_continuous(labels = scales::label_percent())
+```
+
+Negative denominators: `debt_to_equity` (denominator: equity), `interest_cover` (EBE) and `repayment_capacity` (CAF) divide by an amount that can be negative. Then the ranking flips: a firm with negative equity gets a negative debt to equity, like it had no debt (the U shapes in the plot). How many rows have a negative equity, EBE or CAF, and how often do they fail?
+
+```{r}
+training_set %>%
+  summarise(failure_rate = mean(Y),
+            share_negative_equity = mean(equity_share < 0, na.rm = TRUE),
+            failure_rate_negative_equity = mean(Y[which(equity_share < 0)]),
+            share_negative_ebe = mean(ebe_margin < 0, na.rm = TRUE),
+            failure_rate_negative_ebe = mean(Y[which(ebe_margin < 0)]),
+            share_negative_caf = mean(caf_pct_turnover < 0, na.rm = TRUE),
+            failure_rate_negative_caf = mean(Y[which(caf_pct_turnover < 0)]))
+```
+
+**Decision**: these firms are among the riskiest (have average failing rates well above the average of the training set), so we do not drop the three ratios but **invert** them: `equity_to_debt` (equity / debt), `ebe_to_interest` (EBE / interest) and `caf_to_debt` (CAF / debt). With the amount that can be negative in the numerator, the order is kept: a negative equity, EBE or CAF gives a negative value (the riskiest), and a firm with no debt or no interest gets an infinite value (the safest, which will be set to the highest value by winsorisation later). We also add `negative_equity`, to keep a note of the firms with a negative equity. These changes in the ratios are added to the accounts too so that they can be used for later models.
+
+```{r}
+invert_ratios <- function(data) {
+  data %>%
+    mutate(equity_to_debt = 100 / debt_to_equity,
+           ebe_to_interest = 100 / interest_cover,
+           caf_to_debt = 1 / repayment_capacity,
+           negative_equity = !is.na(equity_share) & equity_share < 0)
+}
+
+accounts <- invert_ratios(accounts)
+firm_years <- invert_ratios(firm_years)
+training_set <- invert_ratios(training_set)
+
+negative_denominator <- c("debt_to_equity", "interest_cover", "repayment_capacity")
+inverted_ratios <- c("equity_to_debt", "ebe_to_interest", "caf_to_debt")
+```
+
+AUC of the three inverted ratios, replacing the original ones:
+
+```{r}
+inverted_auc <- tibble(ratio = inverted_ratios, auc = NA_real_)
+
+for (i in 1:length(inverted_ratios)) {
+  x <- training_set[[inverted_ratios[i]]]
+  ok <- is.finite(x)
+  inverted_auc$auc[i] <- auc_value(x[ok], training_set$Y[ok])
+}
+
+auc_table <- bind_rows(auc_table, inverted_auc %>% mutate(auc_compare = pmax(auc, 1 - auc))) %>%
+  filter(!(ratio %in% negative_denominator)) %>%
+  arrange(desc(auc_compare))
+auc_table
+```
+
+Failure rate by age of the firm, and range of the ratios (to see the extreme values):
+
+```{r}
+age_breaks <- c(-Inf, 3, 5, 10, 20, Inf)
+age_labels <- c("under 3", "3 to 5", "5 to 10", "10 to 20", "over 20")
+
+training_set %>%
+  group_by(age_band = cut(age_years, breaks = age_breaks, labels = age_labels)) %>%
+  summarise(rows = n(), failure_rate = mean(Y))
+
+training_set %>%
+  select(all_of(auc_table$ratio)) %>%
+  pivot_longer(everything(), names_to = "ratio", values_to = "value") %>%
+  filter(is.finite(value)) %>%
+  group_by(ratio) %>%
+  summarise(min = min(value), q025 = quantile(value, 0.025), median = median(value),
+            q975 = quantile(value, 0.975), max = max(value))
+```
+
+**Findings and decisions**:
+
+- **Missing ratios**: we keep all the rows (dropping confidential or simplified accounts would remove a large part of the small firms). A missing ratio is replaced by the training median (not the training average since there are extreme values), and `account_type` and `confidential` are included in the model to be able to differentiate them.
+- **Negative denominators**: `debt_to_equity`, `interest_cover` and `repayment_capacity` are replaced by their inverses, plus the `negative_equity` indicator (as said before).
+- **Choice of the ratios**: from the AUC table, we keep the ratios that best separate failing and healthy firms, without repeating the same information: `equity_share`, `liquidity` and `caf_pct_turnover`. `ebe_margin` and `pretax_margin` measure profitability almost like `caf_pct_turnover`, and `equity_to_debt` almost like `equity_share`, so they would not add much. We complete them with `ebe_to_interest` and `caf_to_debt`, the weight of interest and debt. Five ratios keep the model readable. It is important to note that **we don't** **choose them with AIC or BIC**: with millions of rows, adding almost any ratio improves the fit by far more than the penalty of AIC (2 per variable) or BIC ($\ln(n) = 14.9$ per variable, with $n$ = 2,967,971 training rows), and every ratio comes out significant, so **a stepwise selection would keep them all**. AIC and BIC would also assume that each row brings new information, which is not the case here (the same firm appears several times, with overlapping windows).
+- **Firm characteristics**: from Sirene we only use the creation date (for the age) and the sector, which do not change over time. Young firms fail more often but not in a straight line, so the age is included in the model in different brackets: if we only used the age (`age_years`), there would only be one coefficient. With brackets, each one gets its own coefficient so the actual shape of failures by age is considered. So, we distinguish the following age brackets: under 3 year old, 3 to 5, 5 to 10, 10 to 20 and more than 20 years old.
+- **Extreme values**: as done before, each ratio is winsorised at its 2.5% and 97.5% quantiles (infinite values, for firms with no debt or no interest, end up at the highest value). The quantiles and the medians come from the training set only.
+
+```{r}
+baseline_ratios <- c("equity_share", "liquidity", "caf_pct_turnover",
+                     "ebe_to_interest", "caf_to_debt")
+
+model_rows <- firm_years %>%
+  mutate(age_band = cut(age_years, breaks = age_breaks, labels = age_labels))
+
+for (r in baseline_ratios) {
+  training_values <- model_rows[[r]][model_rows$closing_year < first_testing_year]
+  training_values <- training_values[is.finite(training_values)]
+  limits <- quantile(training_values, probs = c(0.025, 0.975))
+  training_median <- median(training_values)
+
+  model_rows[[r]] <- Winsorize(replace_na(model_rows[[r]], training_median), val = limits)
+}
+
+training_set <- model_rows %>%
+  filter(closing_year < first_testing_year) %>%
+  left_join(firm_folds, by = "siren")
+testing_set <- model_rows %>% filter(closing_year >= first_testing_year)
+testing_set_clean <- testing_set %>% filter(!(siren %in% failing_firms_training))
+```
+
+### 4.3 Model
+
+The baseline: the 5 ratios, the negative equity indicator and the firm characteristics, fitted on the whole training set (`reformulate()` writes the formula from the list of variables):
+
+```{r}
+firm_variables <- c("negative_equity", "account_type", "confidential", "age_band", "naf_section")
+baseline_formula <- reformulate(c(baseline_ratios, firm_variables), response = "Y")
+baseline_formula
+
+baseline_model <- glm(baseline_formula, data = training_set, family = "binomial", model = FALSE)
+summary(baseline_model)
+```
+
+The rows of the same firm are not independent, so the standard errors are too small and the p values too optimistic: we judge the model by its AUC.
+
+**Cross validated AUC**, with the folds by firm: each fold is predicted by a model fitted on the other 4. It tells how well the model ranks firms it has not seen, from the same years as the training set:
+
+```{r}
+auc_by_fold <- rep(NA, number_of_folds)
+
+for (k in 1:number_of_folds) {
+  fitting_part <- training_set %>% filter(fold != k)
+  validation_part <- training_set %>% filter(fold == k)
+
+  model_k <- glm(baseline_formula, data = fitting_part, family = "binomial", model = FALSE)
+  p_validation <- predict(model_k, newdata = validation_part, type = "response")
+  auc_by_fold[k] <- auc_value(p_validation, validation_part$Y)
+}
+
+rm(model_k, fitting_part, validation_part)
+invisible(gc())
+```
+
+AUC on the training set, by cross validation, and on the two testing sets. The gap between the cross validated AUC (same years, new firms) and the testing AUC (new years) shows how much the model loses when the economy changes:
+
+```{r}
+p_training <- baseline_model$fitted.values
+p_testing <- predict(baseline_model, newdata = testing_set, type = "response")
+p_testing_clean <- predict(baseline_model, newdata = testing_set_clean, type = "response")
+
+c(training_auc = auc_value(p_training, training_set$Y),
+  cross_validated_auc = mean(auc_by_fold),
+  testing_auc = auc_value(p_testing, testing_set$Y),
+  testing_clean_auc = auc_value(p_testing_clean, testing_set_clean$Y))
+
+plot(performance(prediction(p_training, training_set$Y),
+                 measure = "tpr", x.measure = "fpr"), col = "blue")
+plot(performance(prediction(p_testing, testing_set$Y),
+                 measure = "tpr", x.measure = "fpr"), col = "red", add = TRUE)
+abline(0, 1, lty = 2)
+legend("bottomright", c("Training", "Testing"), col = c("blue", "red"), lty = 1)
+```
+
+The four AUCs are very close: the model ranks new firms and new years almost as well, and the overlap between the two sets does not drive the result.
+
+**Calibration**: the AUC only says if the firms are ranked well; a predicted probability of failing must also be right in level. Predicted and observed failure rates by decile of predicted probability of failing on the testing set, and by closing year. In the 2nd plot, and in all the plots by year from now on, the dashed line separates the training years (on the left) from the testing years:
+
+```{r}
+calibration_table <- testing_set %>%
+  mutate(p_baseline = p_testing,
+         decile = ntile(p_baseline, 10)) %>%
+  group_by(decile) %>%
+  summarise(rows = n(), predicted_rate = mean(p_baseline), observed_rate = mean(Y))
+calibration_table
+
+ggplot(calibration_table, aes(x = predicted_rate, y = observed_rate)) +
+  geom_point() +
+  geom_abline(linetype = "dashed") +
+  scale_x_continuous(labels = scales::label_percent()) +
+  scale_y_continuous(labels = scales::label_percent())
+
+model_rows %>%
+  mutate(p_baseline = predict(baseline_model, newdata = model_rows, type = "response")) %>%
+  group_by(closing_year) %>%
+  summarise(observed = mean(Y), predicted = mean(p_baseline)) %>%
+  pivot_longer(c(observed, predicted), names_to = "failure_rate", values_to = "value") %>%
+  ggplot(aes(x = closing_year, y = value, colour = failure_rate)) +
+  geom_line() + geom_point() +
+  geom_vline(xintercept = first_testing_year - 0.5, linetype = "dashed") +
+  scale_x_continuous(breaks = 2016:2023) +
+  scale_y_continuous(limits = c(0, NA), labels = scales::label_percent())
+```
+
+The predicted failure rate barely changes with the years, while the observed one does: the accounts alone say nothing about the state of the economy (for example, the end of the Covid support). Topic B adds macro data so that the predictions can follow the economy, and topic C checks and corrects the level of the predicted probabilities.
+
+## 5. Lasso
+
+The baseline uses a few variables chosen by (thinking) hand. The Lasso starts from all of them and its criterion is purely data driven. Its penalty shrinks the coefficients and sets the least useful ones to exactly zero. It uses the same training and testing sets and the same folds by firm as the baseline, so the two can be compared.
+
+```{r}
+rm(announcements, openings, accounts_before_failure, failing_firms_with_accounts, deciles, gaps)
+invisible(gc())
+```
+
+### 5.1 Variables
+
+The Lasso starts from all the variables of the baseline, plus four new ones:
+
+- `log_turnover`: the size of the firm (log of the turnover)
+- `loss`: a negative net income, also published by the confidential filings
+- `turnover_growth`: the growth of the turnover since the previous accounts of the firm
+- `equity_share_change`: the change of the equity share since the previous accounts of the firm
+
+`turnover_growth` and `equity_share_change` compare the current accounts with the firm's previous ones. The previous accounts were already public before the current ones, so both were known at the time of the scoring.
+
+```{r}
+previous_accounts <- accounts %>%
+  filter(account_type %in% c("C", "S")) %>%
+  arrange(siren, closing_date) %>%
+  group_by(siren) %>%
+  mutate(turnover_growth = turnover / lag(turnover) - 1,
+         equity_share_change = equity_share - lag(equity_share)) %>%
+  ungroup() %>%
+  select(siren, closing_date, turnover_growth, equity_share_change)
+
+lasso_rows <- firm_years %>%
+  left_join(previous_accounts, by = c("siren", "closing_date")) %>%
+  mutate(log_turnover = log(1 + pmax(turnover, 0)),
+         loss = !is.na(net_income) & net_income < 0,
+         age_band = cut(age_years, breaks = age_breaks, labels = age_labels),
+         legal_form = replace_na(legal_form, "unknown"))
+
+rm(firm_years, previous_accounts)
+invisible(gc())
+```
+
+The candidate variables are of three kinds:
+
+- **numeric** (`lasso_numeric`): winsorised and missing values replaced by the median, as in 4.2
+- **flags** (`lasso_flags`): indicators, TRUE or FALSE, left as they are
+- **categories** (`lasso_factors`): turned into one dummy variable per category
+
+```{r}
+lasso_numeric <- c(setdiff(candidate_ratios, negative_denominator), inverted_ratios,
+                   "log_turnover", "turnover_growth", "equity_share_change")
+lasso_flags <- c("negative_equity", "confidential", "loss")
+lasso_factors <- c("account_type", "age_band", "naf_section", "legal_form")
+
+lasso_rows <- lasso_rows %>%
+  select(siren, closing_year, Y, all_of(c(lasso_numeric, lasso_flags, lasso_factors)))
+
+for (r in lasso_numeric) {
+  training_values <- lasso_rows[[r]][lasso_rows$closing_year < first_testing_year]
+  training_values <- training_values[is.finite(training_values)]
+  limits <- quantile(training_values, probs = c(0.025, 0.975))
+  training_median <- median(training_values)
+
+  lasso_rows[[r]] <- Winsorize(replace_na(lasso_rows[[r]], training_median), val = limits)
+}
+```
+
+`glmnet()` needs a matrix, with one column per variable (and per category). Building it for all the rows, so that the training and testing sets have exactly the same columns, and then split it:
+
+```{r}
+lasso_formula <- reformulate(c(lasso_numeric, lasso_flags, lasso_factors))
+lasso_matrix <- sparse.model.matrix(lasso_formula, data = lasso_rows)[, -1]
+
+is_training <- lasso_rows$closing_year < first_testing_year
+lasso_training <- lasso_matrix[is_training, ]
+lasso_testing <- lasso_matrix[!is_training, ]
+
+training_folds <- lasso_rows %>%
+  filter(is_training) %>%
+  left_join(firm_folds, by = "siren") %>%
+  pull(fold)
+
+c(rows = nrow(lasso_matrix), columns = ncol(lasso_matrix),
+  same_rows_as_baseline = all(lasso_rows$siren[!is_training] == testing_set$siren))
+
+rm(lasso_matrix)
+invisible(gc())
+```
+
+### 5.2 Lambda
+
+`cv.glmnet()` chooses lambda by cross validation, with the AUC as criterion and our folds by firm. We use 30 values of lambda, and keep the result as a saved copy:
+
+```{r}
+lasso_file <- file.path(processed_dir, "cv_lasso_v2.rds")
+
+if (!file.exists(lasso_file)) {
+  set.seed(123)
+  cv_lasso <- cv.glmnet(lasso_training, lasso_rows$Y[is_training], family = "binomial",
+                        alpha = 1, type.measure = "auc", foldid = training_folds,
+                        nlambda = 30, lambda.min.ratio = 0.003)
+  saveRDS(cv_lasso, lasso_file)
+}
+
+cv_lasso <- readRDS(lasso_file)
+
+plot(cv_lasso)
+c(lambda_min = cv_lasso$lambda.min, lambda_1se = cv_lasso$lambda.1se)
+```
+
+**Decision**: we keep `lambda.1se`, the largest lambda whose cross validated AUC is within one standard error of the best one: fewer variables for almost the same AUC. This lambda keeps the following variables:
+
+```{r}
+lasso_coefficients <- coef(cv_lasso, s = "lambda.1se")
+kept_variables <- setdiff(rownames(lasso_coefficients)[as.vector(lasso_coefficients != 0)],
+                          "(Intercept)")
+length(kept_variables)
+kept_variables
+```
+
+### 5.3 Results
+
+AUC of the baseline and of the Lasso on the training set, by cross validation, and on the two testing sets:
+
+```{r}
+p_lasso_training <- as.vector(predict(cv_lasso, newx = lasso_training, s = "lambda.1se", type = "response"))
+p_lasso_testing <- as.vector(predict(cv_lasso, newx = lasso_testing, s = "lambda.1se", type = "response"))
+p_lasso_all <- rep(NA_real_, nrow(lasso_rows))
+p_lasso_all[is_training] <- p_lasso_training
+p_lasso_all[!is_training] <- p_lasso_testing
+p_lasso_testing_clean <- p_lasso_testing[!(testing_set$siren %in% failing_firms_training)]
+
+model_comparison <- tibble(model = c("Baseline", "Lasso"),
+                           training_auc = c(auc_value(p_training, training_set$Y),
+                                            auc_value(p_lasso_training, lasso_rows$Y[is_training])),
+                           cross_validated_auc = c(mean(auc_by_fold),
+                                                   cv_lasso$cvm[cv_lasso$lambda == cv_lasso$lambda.1se]),
+                           testing_auc = c(auc_value(p_testing, testing_set$Y),
+                                           auc_value(p_lasso_testing, testing_set$Y)),
+                           testing_clean_auc = c(auc_value(p_testing_clean, testing_set_clean$Y),
+                                                 auc_value(p_lasso_testing_clean, testing_set_clean$Y)))
+model_comparison
+```
+
+Both models are scored on the same firms, so we compare their test AUCs with a paired test (DeLong, `pROC::roc.test()`):
+
+```{r}
+pROC::roc.test(pROC::roc(testing_set$Y, p_testing, quiet = TRUE),
+               pROC::roc(testing_set$Y, p_lasso_testing, quiet = TRUE))
+```
+
+Predicted and observed failure rates by closing year, for both models:
+
+```{r}
+level_by_closing_year <- lasso_rows %>%
+  mutate(lasso = p_lasso_all,
+         baseline = predict(baseline_model, newdata = model_rows, type = "response")) %>%
+  group_by(closing_year) %>%
+  summarise(observed = mean(Y), baseline = mean(baseline), lasso = mean(lasso))
+
+level_by_closing_year %>%
+  pivot_longer(-closing_year, names_to = "failure_rate", values_to = "value") %>%
+  ggplot(aes(x = closing_year, y = value, colour = failure_rate)) +
+  geom_line() + geom_point() +
+  geom_vline(xintercept = first_testing_year - 0.5, linetype = "dashed") +
+  scale_x_continuous(breaks = 2016:2023) +
+  scale_y_continuous(limits = c(0, NA), labels = scales::label_percent())
+```
+
+The AUC says whether more variables rank the firms better; the plot, whether they also get the level right year by year.
+
+**Findings and decisions**:
+
+- **Ranking**: the Lasso ranks the firms better than the baseline (0.766 against 0.740 on the testing set, 0.759 against 0.735 on the clean one), and DeLong's test rejects equal AUCs. Its training, cross validated and testing AUCs are almost equal: no overfitting.
+- **Level**: both models predict 1.6% to 1.9% every year, while the observed rate rises to 2.5 to 2.7%. More variables from the accounts do not fix this: none of them says anything about the economy.
+- **Decision**: the lasso variables should feed the hazard model. In section 7 we keep the baseline variables, to measure the effect of the macro data on a simple model, so this is the first improvement to make.
+
+```{r}
+write_parquet(accounts, file.path(processed_dir, "accounts_for_hazard.parquet"))
+testing_set <- testing_set %>% select(siren, Y)
+testing_set_clean <- testing_set_clean %>% select(siren, Y)
+lasso_rows <- lasso_rows %>% select(siren, closing_year, Y)
+
+rm(accounts, model_rows, training_set, baseline_model, p_training, p_testing, p_testing_clean,
+   p_lasso_all, p_lasso_training)
+invisible(gc())
+```
+
+## 6. Gradient boosting
+
+Gradient boosting builds many small decision trees, one after the other: each new tree focuses on the firms the previous ones got wrong. Unlike a logistic regression, it can pick up thresholds (e.g. , the risk jumps once the equity turns negative) and combinations of variables. It uses the same variables, training and testing sets and folds as the Lasso.
+
+How many trees? We try 25, 50, ...up to 500 trees and keep the number with the best cross validated AUC:
+
+```{r}
+labels_training <- lasso_rows$Y[is_training]
+boosting_parameters <- list(objective = "binary:logistic", eval_metric = "auc",
+                            eta = 0.1, max_depth = 4, tree_method = "hist")
+maximum_trees <- 500
+
+boosting_file <- file.path(processed_dir, "cv_boosting_v2.rds")
+
+if (!file.exists(boosting_file)) {
+  tree_counts <- seq(25, maximum_trees, by = 25)
+  auc_by_trees <- matrix(NA, nrow = length(tree_counts), ncol = number_of_folds)
+
+  for (k in 1:number_of_folds) {
+    in_fold <- training_folds == k
+    fitting_part <- xgb.DMatrix(lasso_training[!in_fold, ], label = labels_training[!in_fold])
+    validation_part <- xgb.DMatrix(lasso_training[in_fold, ], label = labels_training[in_fold])
+
+    set.seed(123)
+    model_k <- xgb.train(params = boosting_parameters, data = fitting_part,
+                         nrounds = maximum_trees, verbose = 0)
+
+    for (i in seq_along(tree_counts)) {
+      p_validation <- predict(model_k, validation_part, iterationrange = c(1, tree_counts[i]))
+      auc_by_trees[i, k] <- auc_value(p_validation, labels_training[in_fold])
+    }
+
+    rm(fitting_part, validation_part, model_k, p_validation)
+    invisible(gc())
+  }
+
+  cv_boosting <- list(evaluation_log = data.frame(iter = tree_counts,
+                                                  test_auc_mean = rowMeans(auc_by_trees)))
+  saveRDS(cv_boosting, boosting_file)
+}
+cv_boosting <- readRDS(boosting_file)
+
+boosting_log <- cv_boosting$evaluation_log
+auc_column <- grep("test.*auc.*mean", names(boosting_log), value = TRUE)[1]
+number_of_trees <- boosting_log$iter[which.max(boosting_log[[auc_column]])]
+c(number_of_trees = number_of_trees, cross_validated_auc = max(boosting_log[[auc_column]]))
+```
+
+The final model, fitted on the whole training set, and the AUCs of the three models:
+
+```{r}
+boosting_training <- xgb.DMatrix(lasso_training, label = labels_training)
+rm(lasso_training)
+invisible(gc())
+
+set.seed(123)
+boosting_model <- xgb.train(params = boosting_parameters, data = boosting_training,
+                            nrounds = number_of_trees, verbose = 0)
+
+p_boosting_training <- predict(boosting_model, boosting_training)
+p_boosting_testing <- predict(boosting_model, lasso_testing)
+p_boosting_testing_clean <- p_boosting_testing[!(testing_set$siren %in% failing_firms_training)]
+
+model_comparison <- bind_rows(model_comparison,
+  tibble(model = "Boosting",
+         training_auc = auc_value(p_boosting_training, labels_training),
+         cross_validated_auc = max(boosting_log[[auc_column]]),
+         testing_auc = auc_value(p_boosting_testing, testing_set$Y),
+         testing_clean_auc = auc_value(p_boosting_testing_clean, testing_set_clean$Y)))
+model_comparison
+
+pROC::roc.test(pROC::roc(testing_set$Y, p_lasso_testing, quiet = TRUE),
+               pROC::roc(testing_set$Y, p_boosting_testing, quiet = TRUE))
+```
+
+Which variables the trees use most (share of the total gain):
+
+```{r}
+head(xgboost::xgb.importance(model = boosting_model), 10)
+```
+
+Predicted and observed failure rates by closing year, for the three models:
+
+```{r}
+p_boosting_all <- rep(NA_real_, nrow(lasso_rows))
+p_boosting_all[is_training] <- p_boosting_training
+p_boosting_all[!is_training] <- p_boosting_testing
+
+level_by_closing_year <- level_by_closing_year %>%
+  left_join(lasso_rows %>%
+              mutate(boosting = p_boosting_all) %>%
+              group_by(closing_year) %>%
+              summarise(boosting = mean(boosting)),
+            by = "closing_year")
+level_by_closing_year
+
+level_by_closing_year %>%
+  pivot_longer(-closing_year, names_to = "failure_rate", values_to = "value") %>%
+  ggplot(aes(x = closing_year, y = value, colour = failure_rate)) +
+  geom_line() + geom_point() +
+  geom_vline(xintercept = first_testing_year - 0.5, linetype = "dashed") +
+  scale_x_continuous(breaks = 2016:2023) +
+  scale_y_continuous(limits = c(0.01, NA), breaks = seq(0.01, 0.03, by = 0.005),
+                     labels = scales::label_percent())
+```
+
+**Findings and decisions**:
+
+- **Ranking**: boosting ranks the firms clearly best: 0.824 on the testing set, against 0.766 for the Lasso, and DeLong's test rejects equal AUCs (the p value is extremely small). The gap between training and testing is small (0.841 against 0.824), so it barely overfits. The cross validated AUC still rises at 500 trees, so more trees could do slightly better.
+- **What it uses**: mostly the equity share, the liquidity and the size (log turnover), the same core as the baseline, but with thresholds and interactions.
+- **Level**: like the other two, it does not follow the rise of the failure rate in the testing years.
+- **Decision**: boosting is the best model to rank the firms, but it is hard to explain. Its information should also feed the hazard model, together with the Lasso variables.
+
+```{r}
+rm(boosting_training, boosting_model, p_boosting_training, p_boosting_testing, p_boosting_testing_clean, p_boosting_all,
+   testing_set, testing_set_clean, lasso_rows, lasso_testing, labels_training,
+   p_lasso_testing, p_lasso_testing_clean, is_training)
+invisible(gc())
+```
+
+## 7. Topic B: Hazard model
+
+**Question**: does the state of the economy make the predictions better?
+
+To answer it properly, we go from the baseline to a **hazard model** (Shumway, 2001), and then add the macro data to it.
+
+The baseline model has two problems for this question:
+
+- **Overlapping windows**: one failure gives `Y = 1` to two or three rows (years, as talked about in section 3), and the training and testing sets share some failures (see 4.1).
+- **Vague timing**: each window lasts 29 months, so it is not clear which moment of the economy should explain a potential failure.
+
+In a hazard model, we score every firm still alive **once a year** with its latest public accounts on the 1st of January and ask: will it fail **during this year**? So:
+
+- each failure belongs to **one row only**, the year it happens
+- the economy is measured precisely at one date, the first day of each year
+- a firm that stops filing keeps being scored with its last accounts (up to 36 months after their closing, the set horizon), and the **age of these accounts becomes a warning sign itself**
+- the age of the firm gives the **baseline hazard**: the risk of failing at each age for a typical firm, before looking at its accounts (see 4.2). So, the accounts and the state of the economy alter each firm's risk (from that baseline level).
+
+It also gives a **one year probability of failing** (the one used by banks; topic C will calibrate it).
+
+### 7.1 Data set
+
+For each firm and each year: the latest accounts public on the 1st of January, closed less than 36 months before. For firms that stopped publishing accounts and repeated past accounts are needed (up until 36 months later), `uncount()` is used to repeat each row once per year in which it is used:
+
+```{r}
+accounts <- read_parquet(file.path(processed_dir, "accounts_for_hazard.parquet"))
+
+hazard_rows <- accounts %>%
+  filter(account_type %in% c("C", "S"), closing_year >= 2016) %>%
+  mutate(public_date = closing_date %m+% months(filing_delay_months),
+         end_date = closing_date %m+% months(horizon_months)) %>%
+  select(siren, closing_date, public_date, end_date, account_type, confidential,
+         turnover, negative_equity, all_of(baseline_ratios)) %>%
+  arrange(siren, closing_date) %>%
+  group_by(siren) %>%
+  mutate(next_public_date = lead(public_date)) %>%
+  ungroup() %>%
+  mutate(first_year = year(public_date) + 1,
+         last_year = pmin(year(next_public_date), year(end_date), na.rm = TRUE)) %>%
+  filter(last_year >= first_year) %>%
+  uncount(last_year - first_year + 1, .id = "year_number") %>%
+  mutate(observation_year = first_year + year_number - 1,
+         observation_date = make_date(observation_year, 1, 1))
+
+rm(accounts)
+invisible(gc())
+```
+
+Then, rows are completed in the same way as in the baseline model:
+
+- failure date and firm characteristics are added
+
+- only the firms still alive on the 1st of January are kept
+
+- `Y = 1` if the firm fails during the year
+
+- only the years fully covered by the BODACC are kept
+
+- the same population as in the baseline model is kept
+
+```{r}
+hazard_rows <- hazard_rows %>%
+  left_join(failures %>% select(siren, date_failure), by = "siren") %>%
+  left_join(firms, by = "siren") %>%
+  filter(is.na(date_failure) | date_failure >= observation_date,
+         observation_date %m+% months(12) <= last_bodacc_date,
+         observation_year >= 2018) %>%
+  mutate(Y = as.integer(!is.na(date_failure) & date_failure < observation_date %m+% months(12)),
+         age_years = as.numeric(observation_date - creation_date) / 365.25,
+         age_band = cut(age_years, breaks = age_breaks, labels = age_labels),
+         accounts_age_months = as.numeric(observation_date - closing_date) / 30.44,
+         sme = case_when(!is.na(turnover) ~ turnover < 50e6,
+                         TRUE ~ !(firm_category %in% c("ETI", "GE")))) %>%
+  filter(sme,
+         str_starts(legal_form_code, "5"),
+         !(naf_section %in% c("K", "O")),
+         !is.na(naf_section), !is.na(creation_date))
+```
+
+We start in 2018, the first year when all firms can have public accounts from 2016 (2018 then drops out once the macro data is added, see 7.2).
+
+Checking with SPHA: on the 1st of January 2022, 2023 and 2024 it is scored with its 2020, 2021 and 2022 accounts, and only 2024, the year of its failure (April 2024), has `Y = 1`:
+
+```{r}
+hazard_rows %>%
+  filter(siren == "502888522") %>%
+  select(observation_date, closing_date, accounts_age_months, date_failure, Y)
+```
+
+The hazard data set by year (now `Y` is the failure rate **within one year**):
+
+```{r}
+hazard_rows %>%
+  group_by(observation_year) %>%
+  summarise(rows = n(), failures = sum(Y), failure_rate = mean(Y))
+```
+
+Each failure is now on one row only (number of failing firms by number of rows with `Y = 1`):
+
+```{r}
+hazard_rows %>%
+  filter(Y == 1) %>%
+  count(siren, name = "rows_with_Y1") %>%
+  count(rows_with_Y1)
+```
+
+### 7.2 Macro data
+
+Four series are included, all known on the 1st of January when the firm is scored:
+
+- **Failures in the sector**: growth of the number of failures in the firm's sector (NAF section) during the previous year, from BODACC data. Failures tend to come together (shocks hit together), so last year's failures can help predict this year's.
+- **Firm creations in the sector**: growth of the number of companies created in the firm's sector during the three previous years, compared with the three years before, from Sirene. Young firms are the most fragile (see 4.2), so a wave of creations can forecast a wave of fragile firms a few years later.
+- **Interest rate**: the 10 year French government bond rate (OAT) in December of the previous year, from the ECB.
+- **Electricity prices**: growth of the price of electricity sold to firms during the previous year (INSEE producer price index), for the firms of **energy intensive industries**. Energy shocks should hit them much harder than the others.
+
+Failures by sector and year, and their growth (`lag()` is the previous year of the same sector):
+
+```{r}
+sector_failures <- failures %>%
+  left_join(firms %>% select(siren, naf_section), by = "siren") %>%
+  filter(!is.na(naf_section)) %>%
+  count(naf_section, failure_year = year(date_failure), name = "failures_in_year") %>%
+  group_by(naf_section) %>%
+  arrange(failure_year) %>%
+  mutate(sector_failures_growth = failures_in_year / lag(failures_in_year) - 1) %>%
+  ungroup() %>%
+  transmute(naf_section, observation_year = failure_year + 1, sector_failures_growth)
+```
+
+The OAT (French 10 year) rate is downloaded once from the ECB and kept as a saved copy:
+
+```{r}
+macro_dir <- file.path(processed_dir, "macro")
+oat_file <- file.path(macro_dir, "oat_10y.csv")
+
+if (!file.exists(oat_file)) {
+  dir.create(macro_dir, showWarnings = FALSE)
+  oat_raw <- read.csv("https://data-api.ecb.europa.eu/service/data/IRS/M.FR.L.L40.CI.0000.EUR.N.Z?format=csvdata")
+  write.csv(oat_raw %>% select(TIME_PERIOD, OBS_VALUE), oat_file, row.names = FALSE)
+}
+
+oat <- read.csv(oat_file) %>%
+  mutate(month = ym(TIME_PERIOD)) %>%
+  filter(month(month) == 12) %>%
+  transmute(observation_year = year(month) + 1, oat_10y = OBS_VALUE)
+
+```
+
+Companies created by sector and year, from all the firms of Sirene. For each year, the companies created during the three previous years compared with the three years before (e.g. for a firm scored in 2023: creations in 2020 to 2022 against 2017 to 2019; a positive value means a recent wave of new, still fragile firms in the sector). The counts are kept as a saved copy:
+
+```{r}
+creations_file <- file.path(macro_dir, "sector_creations.csv")
+
+if (!file.exists(creations_file)) {
+  creations_count <- open_dataset(file.path(data_dir, "sirene", "StockUniteLegale_utf8.parquet")) %>%
+    select(dateCreationUniteLegale, categorieJuridiqueUniteLegale, activitePrincipaleUniteLegale) %>%
+    collect() %>%
+    transmute(creation_year = year(as.Date(dateCreationUniteLegale)),
+              legal_form_code = as.character(categorieJuridiqueUniteLegale),
+              naf_code = activitePrincipaleUniteLegale) %>%
+    filter(str_starts(legal_form_code, "5"), creation_year >= 2008) %>%
+    left_join(naf_sections, by = "naf_code") %>%
+    filter(!is.na(naf_section)) %>%
+    count(naf_section, creation_year, name = "creations")
+  write.csv(creations_count, creations_file, row.names = FALSE)
+  rm(creations_count)
+  invisible(gc())
+}
+
+sector_creations <- read.csv(creations_file) %>%
+  group_by(naf_section) %>%
+  arrange(creation_year) %>%
+  mutate(creations_last_3_years = creations + lag(creations) + lag(creations, 2),
+         sector_creations_boom = creations_last_3_years / lag(creations_last_3_years, 3) - 1) %>%
+  ungroup() %>%
+  transmute(naf_section, observation_year = creation_year + 1, sector_creations_boom)
+```
+
+The electricity price index is the INSEE producer price index of electricity sold to firms for their own consumption (CPF 35.11 and 35.14). INSEE stopped the old series (010534769, base 2015) in February 2024 and continues it with the new one (010764291, base 2021), with a linking coefficient of 1.2321: we use the old series until August 2023 and the new one, times 1.2321, after. `read_insee_series()` downloads a series from INSEE, and the result is kept as a saved copy:
+
+```{r}
+electricity_file <- file.path(macro_dir, "electricity_prices_firms.csv")
+
+read_insee_series <- function(idbank) {
+  insee_xml <- read_xml(paste0("https://bdm.insee.fr/series/sdmx/data/SERIES_BDM/", idbank))
+  xml_ns_strip(insee_xml)
+  observations <- xml_find_all(insee_xml, "//Obs")
+  tibble(month = xml_attr(observations, "TIME_PERIOD"),
+         value = as.numeric(xml_attr(observations, "OBS_VALUE")))
+}
+
+if (!file.exists(electricity_file)) {
+  dir.create(macro_dir, showWarnings = FALSE)
+  old_series <- read_insee_series("010534769")
+  new_series <- read_insee_series("010764291")
+  electricity_prices_raw <- bind_rows(
+    old_series %>% filter(month < "2023-09"),
+    new_series %>% filter(month >= "2023-09") %>% mutate(value = value * 1.2321))
+  write.csv(electricity_prices_raw, electricity_file, row.names = FALSE)
+}
+```
+
+Its growth, from December t to December t+1:
+
+```{r}
+electricity_prices <- read.csv(electricity_file) %>%
+  mutate(month = ym(month)) %>%
+  filter(month(month) == 12) %>%
+  arrange(month) %>%
+  mutate(electricity_price_growth = value / lag(value) - 1) %>%
+  transmute(observation_year = year(month) + 1, electricity_price_growth)
+```
+
+The energy intensive industries are the ones where energy is more than 5% of the production, according to INSEE: agriculture and fishing, metal ore extraction, paper, chemistry, non metallic minerals (glass, cement), metallurgy, land, water and air transport, and film and broadcasting. We indicate them by their NAF division (first 2 digits of the NAF code):
+
+```{r}
+energy_intensive_nafs <- c("01", "03", "07", "17", "20", "23", "24",
+                                "49", "50", "51", "59", "60")
+```
+
+Adding the 4 series to the hazard data set:
+
+```{r}
+hazard_rows <- hazard_rows %>%
+  left_join(sector_failures, by = c("naf_section", "observation_year")) %>%
+  left_join(sector_creations, by = c("naf_section", "observation_year")) %>%
+  left_join(oat, by = "observation_year") %>%
+  left_join(electricity_prices, by = "observation_year") %>%
+  mutate(energy_intensive = substr(naf_code, 1, 2) %in% energy_intensive_nafs) %>%
+  filter(is.finite(sector_failures_growth), is.finite(sector_creations_boom),
+         !is.na(oat_10y), !is.na(electricity_price_growth))
+```
+
+(The filter drops the few rows of tiny sectors with no failure or no creation in some of the previous years, where the growth can't be computed.) How do the four series move with the years, along with the failure rate? (for the sector series, the average over the rows of the year):
+
+```{r}
+macro_by_year <- hazard_rows %>%
+  group_by(observation_year) %>%
+  summarise(failure_rate = mean(Y),
+            sector_failures_growth = mean(sector_failures_growth),
+            sector_creations_boom = mean(sector_creations_boom),
+            oat_10y = mean(oat_10y),
+            electricity_price_growth = mean(electricity_price_growth))
+macro_by_year
+
+macro_by_year %>%
+  pivot_longer(-observation_year, names_to = "series", values_to = "value") %>%
+  ggplot(aes(x = observation_year, y = value)) +
+  geom_line() + geom_point() +
+  geom_vline(xintercept = 2021.5, linetype = "dashed") +
+  facet_wrap(~ series, ncol = 1, scales = "free_y")
+```
+
+**Findings and decisions**:
+
+- **Training and testing years**: as before, we fit on the older years and test on the recent ones: **2018 - 2021** for training, **2022 - 2025** for testing. So now the two sets don't have a same failure on both sides.
+- **Few time observations**: the macro series only change once a year, so their effect is learned from 3 training years, 2019 to 2021, since 2018 drops out with the macro data (and from the differences between sectors for the failures). This is a main limitation: a macro model with very little history.
+- The series barely move in the training years and jump in the testing years, so the model has to extrapolate: that is the real test.
+
+### 7.3 Results and Comparison
+
+We compare two models, hazard and macro, which predict failures within one year. They can't be directly compared to the baseline or Lasso models, which predict failures within 36 months, not within one year.
+
+- **Hazard model**: without macro data
+- **Macro model**: the same, plus the four macro series. For electricity prices, the model includes their growth, the energy intensive flag and their interaction (`electricity_price_growth * energy_intensive`): the interaction is the extra effect of electricity prices on energy intensive firms
+
+The ratios are treated as in 4.2:
+
+```{r}
+first_testing_year_hazard <- 2022
+
+for (r in baseline_ratios) {
+  training_values <- hazard_rows[[r]][hazard_rows$observation_year < first_testing_year_hazard]
+  training_values <- training_values[is.finite(training_values)]
+  limits <- quantile(training_values, probs = c(0.025, 0.975))
+  training_median <- median(training_values)
+
+  hazard_rows[[r]] <- Winsorize(replace_na(hazard_rows[[r]], training_median), val = limits)
+}
+
+hazard_training <- hazard_rows %>% filter(observation_year < first_testing_year_hazard)
+hazard_testing <- hazard_rows %>% filter(observation_year >= first_testing_year_hazard)
+
+hazard_variables <- c(baseline_ratios, firm_variables, "accounts_age_months")
+macro_variables <- c("sector_failures_growth", "sector_creations_boom", "oat_10y",
+                     "electricity_price_growth * energy_intensive")
+
+hazard_model <- glm(reformulate(hazard_variables, response = "Y"),
+                    data = hazard_training, family = "binomial", model = FALSE)
+macro_model <- glm(reformulate(c(hazard_variables, macro_variables), response = "Y"),
+                   data = hazard_training, family = "binomial", model = FALSE)
+
+macro_coefficients <- summary(macro_model)$coefficients
+macro_coefficients[c("accounts_age_months", "sector_failures_growth", "sector_creations_boom",
+                     "oat_10y", "electricity_price_growth", "energy_intensiveTRUE",
+                     "electricity_price_growth:energy_intensiveTRUE"), ]
+```
+
+Ranking AUC of both models on the testing years, compared with DeLong's test as in 5.3:
+
+```{r}
+p_hazard <- predict(hazard_model, newdata = hazard_testing, type = "response")
+p_macro <- predict(macro_model, newdata = hazard_testing, type = "response")
+
+c(hazard_auc = auc_value(p_hazard, hazard_testing$Y),
+  macro_auc = auc_value(p_macro, hazard_testing$Y))
+
+pROC::roc.test(pROC::roc(hazard_testing$Y, p_hazard, quiet = TRUE),
+               pROC::roc(hazard_testing$Y, p_macro, quiet = TRUE))
+```
+
+Predicted and observed failure rates by year, for both models:
+
+```{r}
+hazard_rows %>%
+  mutate(hazard_model = predict(hazard_model, newdata = hazard_rows, type = "response"),
+         macro_model = predict(macro_model, newdata = hazard_rows, type = "response")) %>%
+  group_by(observation_year) %>%
+  summarise(observed = mean(Y),
+            hazard_model = mean(hazard_model),
+            macro_model = mean(macro_model)) %>%
+  pivot_longer(-observation_year, names_to = "failure_rate", values_to = "value") %>%
+  ggplot(aes(x = observation_year, y = value, colour = failure_rate)) +
+  geom_line() + geom_point() +
+  geom_vline(xintercept = first_testing_year_hazard - 0.5, linetype = "dashed") +
+  scale_y_continuous(limits = c(0, NA), labels = scales::label_percent())
+```
+
+The AUC says whether the economy helps to **rank** the firms (in a given year, all firms face the same rate, so it can only act through the differences between sectors). The plot says whether it helps to get the **level** right, year by year: this is where the macro data should matter most.
+
+**Findings and decisions**:
+
+- **Ranking**: the macro model ranks the firms **worse** than the hazard model (0.690 against 0.747), and DeLong's test rejects equal AUCs (the p value is extremely small). The AUC pools the four testing years, so getting the level of each year wrong also mixes up the firms of different years.
+- **Level**: the hazard model stays flat (around 0.8%) while the observed rate rises from 1.0% to 1.4%. The macro model swings: 2.6% in 2023, 0.7% in 2024, 5.3% in 2025. Its effects are learned from only **3 training years**, when the series barely moved. It fits those years exactly, then extrapolates to an OAT at 3% and electricity prices moving by +71% and -23%. Electricity even comes out with the wrong sign, and creations are not significant.
+- **Decision**: the macro data, as used here, does not improve the predictions. We keep the **hazard model** for topic C: its error is regular (always too low), so its level can be corrected.
+
+## 8. Topic C: Rating and Calibration
+
+**Question**: can we turn the one year predicted probabilities of failing into a **rating scale**, and are they **right in level**, by class and over time?
+
+We group the firms into **rating classes**, each with one predicted probability of failing. The classes must **rank** the firms (the failure rate rises from one class to the next), none should be almost empty (or have most of the firms), and each class must be **calibrated**: its predicted probability close to its observed failure rate, also in the testing years. As said before, we use the hazard model, chosen in 7.3.
+
+### 8.1 Rating scale
+
+The one year predicted probability of failing of every row (hazard model, and macro model for 8.3):
+
+```{r}
+hazard_rows <- hazard_rows %>%
+  mutate(probability_macro = predict(macro_model, newdata = hazard_rows, type = "response"),
+         probability_hazard = predict(hazard_model, newdata = hazard_rows, type = "response"))
+```
+
+The predicted probability **doubles** from one class to the next, as in the rating scales of banks: class 1 below 0.5%, class 2 from 0.5% to 1%, class 3 from 1% to 2%, class 4 from 2% to 4% and class 5 above 4%. A first version had a sixth class above 8%: it held only 0.1% of the rows and its firms failed less often than those of class 5, so we merged them:
+
+```{r}
+probability_bounds <- c(0, 0.005, 0.01, 0.02, 0.04, 1)
+number_of_classes <- length(probability_bounds) - 1
+
+hazard_rows <- hazard_rows %>%
+  mutate(rating = cut(probability_hazard, breaks = probability_bounds,
+                      labels = 1:number_of_classes, include.lowest = TRUE))
+```
+
+Rows and failure rate by class (training years):
+
+```{r}
+hazard_rows %>%
+  filter(observation_year < first_testing_year_hazard) %>%
+  group_by(rating) %>%
+  summarise(rows = n(),
+            predicted_probability = mean(probability_hazard),
+            observed_rate = mean(Y)) %>%
+  mutate(share_of_rows = rows / sum(rows))
+```
+
+**Decision**: the failure rate rises from one class to the next and no class is almost empty, so we keep the 5 classes. In the last class, the model predicts more than what is observed (5.6% against 3.7%): **it is overconfident for the riskiest firms**.
+
+### 8.2 Calibration by class
+
+Calibration on the **testing years** (2022 to 2025): for each class, the predicted probability (average over its rows), the observed failure rate and a 95% interval around it. A class is calibrated if its predicted probability falls inside the interval (the rows of a firm are not independent, so the intervals are a bit too narrow).
+
+```{r}
+calibration_by_class <- hazard_rows %>%
+  filter(observation_year >= first_testing_year_hazard) %>%
+  group_by(rating) %>%
+  summarise(rows = n(),
+            predicted_probability = mean(probability_hazard),
+            observed_rate = mean(Y)) %>%
+  mutate(lower = observed_rate - 1.96 * sqrt(observed_rate * (1 - observed_rate) / rows),
+         upper = observed_rate + 1.96 * sqrt(observed_rate * (1 - observed_rate) / rows),
+         calibrated = predicted_probability >= lower & predicted_probability <= upper)
+calibration_by_class
+
+ggplot(calibration_by_class, aes(x = predicted_probability, y = observed_rate)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0) +
+  geom_abline(linetype = "dashed") +
+  scale_x_continuous(labels = scales::label_percent()) +
+  scale_y_continuous(labels = scales::label_percent())
+```
+
+Points on the dashed line are calibrated; above it, the model **underestimates** the risk.
+
+We do not use the Hosmer and Lemeshow test: with millions of rows it rejects any model, as AIC and BIC in 4.2.
+
+**Findings**:
+
+- Classes 1 to 4 (about 97% of the firms) are **underestimated**: 50% - 90% more firms fail than the model predicts. This is the predicted probability level problem of 7.3, and largely a consequence of our split: the model learned from the Covid support years, when few firms failed, and is tested on the years after, when the failures spiked (as commented before).
+- The last class is calibrated (5.6% predicted, 5.5% observed).
+
+### 8.3 Calibration over time
+
+The scale must also hold **over time**. Observed failure rate of each class, year by year:
+
+```{r}
+rate_by_class_and_year <- hazard_rows %>%
+  group_by(observation_year, rating) %>%
+  summarise(observed_rate = mean(Y), .groups = "drop")
+
+rate_by_class_and_year %>%
+  pivot_wider(names_from = rating, values_from = observed_rate)
+
+ggplot(rate_by_class_and_year, aes(x = observation_year, y = observed_rate, colour = rating)) +
+  geom_line() + geom_point() +
+  geom_vline(xintercept = first_testing_year_hazard - 0.5, linetype = "dashed") +
+  scale_y_continuous(labels = scales::label_percent())
+```
+
+The level of the whole portfolio, year by year, for both models:
+
+```{r}
+level_by_year <- hazard_rows %>%
+  group_by(observation_year) %>%
+  summarise(observed = mean(Y),
+            probability_macro = mean(probability_macro),
+            probability_hazard = mean(probability_hazard)) %>%
+  mutate(gap_macro = probability_macro - observed,
+         gap_hazard = probability_hazard - observed)
+level_by_year
+```
+
+**Findings**:
+
+- The classes keep their order every year and all rise after 2021: the scale **ranks** the firms the same way every year, only its level moves with the economy.
+- The hazard model underestimates more and more (about 0.75% against up to 1.4%). The macro model fits the training years exactly and misses the testing years in both directions.
+
+### 8.4 Correcting the level
+
+The level is wrong, but the error is regular (of repeating magnitude), so we **correct the level each year with last year's error**: on the 1st of January we already know how many firms failed the year before, so we multiply all the predicted probabilities by last year's ratio between the observed failure rate and the average predicted probability. Only past information is used, and the ranking (AUC) does not change:
+
+```{r}
+correction_by_year <- level_by_year %>%
+  arrange(observation_year) %>%
+  mutate(correction_factor = lag(observed) / lag(probability_hazard)) %>%
+  select(observation_year, correction_factor)
+
+hazard_rows <- hazard_rows %>%
+  left_join(correction_by_year, by = "observation_year") %>%
+  mutate(probability_corrected = pmin(probability_hazard * correction_factor, 1))
+```
+
+Corrected level on the testing years, next to the original one:
+
+```{r}
+hazard_rows %>%
+  filter(observation_year >= first_testing_year_hazard) %>%
+  group_by(observation_year) %>%
+  summarise(observed = mean(Y),
+            probability_hazard = mean(probability_hazard),
+            probability_corrected = mean(probability_corrected),
+            correction_factor = mean(correction_factor))
+```
+
+Calibration by class with the corrected probabilities (each firm gets the class of its corrected probability):
+
+```{r}
+hazard_rows %>%
+  filter(observation_year >= first_testing_year_hazard) %>%
+  mutate(rating_corrected = cut(probability_corrected, breaks = probability_bounds,
+                                labels = 1:number_of_classes, include.lowest = TRUE)) %>%
+  group_by(rating_corrected) %>%
+  summarise(rows = n(),
+            predicted_probability = mean(probability_corrected),
+            observed_rate = mean(Y)) %>%
+  mutate(lower = observed_rate - 1.96 * sqrt(observed_rate * (1 - observed_rate) / rows),
+         upper = observed_rate + 1.96 * sqrt(observed_rate * (1 - observed_rate) / rows),
+         calibrated = predicted_probability >= lower & predicted_probability <= upper)
+```
+
+**Findings and decisions**:
+
+- From 2023 on, the correction works: the gap with the observed rate falls from about 45% to 5 to 10% in 2024 and 2025.
+- In 2022 it makes things worse: it learns from 2021, the lowest year of the Covid support.
+- By class, the underestimation of classes 1 to 4 falls to about 20 to 35%, but the last class is now overestimated: the correction moves the level, not the slope.
+- **Decision**: we can trust the **ranking** of the scale, but its **level must be corrected every year**. Last year's failures do this better than the macro data, with one year of delay.
+
+## 9. Conclusion
+
+All the models are fitted on the older years and tested on the recent ones, when failures rose after the end of the Covid support.
+
+| Model | Horizon | Testing AUC | Level in the testing years | Strengths | Weaknesses |
+|------------|------------|------------|------------|------------|------------|
+| Baseline (5 ratios) | 36 months | 0.740 | too low (about 1.7% against 2.5 to 2.7%) | simple, readable | misses the level |
+| Lasso | 36 months | 0.766 | too low | better ranking, no overfitting | 40 variables, same level problem |
+| Gradient boosting | 36 months | **0.824** | too low | best ranking (thresholds, interactions) | hard to explain, long to compute |
+| Hazard | 1 year | **0.747** | too low, more and more (about 0.75% against 1.0 to 1.4%) | one row per failure, regular error that can be corrected | does not follow the economy |
+| Hazard with macro data | 1 year | 0.690 | swings (0.7% to 5.3%) | uses the economy | only 3 training years, extrapolates badly |
+
+(AUCs can only be compared within the same horizon: the target and the rows are different.)
+
+**Therefore:**
+
+- **Ranking**: the accounts carry most of the information. Five ratios already rank the firms well (0.740); all the variables (Lasso, 0.766) and thresholds and interactions (boosting, 0.824) do clearly better.
+- **Predicted probability level**: our split is particularly hard: the training years include the Covid support, when few firms failed, and the testing years the notable failing increase after it. We (somewhat) expected this when we chose it, but it is also the most realistic test: it is exactly the situation a scoring model should face in practice, when the economy swings, and it shows a weakness that an easier split wouldn't have shown. No model gets the level right when the economy swings like this. The macro data, with only 3 training years, does not improve it. Correcting with last year's observed failures does most of the job, with one year of delay.
+- **Rating scale**: the 5 classes keep their order every year, so they can be used to rank the firms, IF their level is corrected every year. The last class is the least reliable.
+- **Limitations**: about two thirds of the failing companies have no accounts in the file; the history is short (accounts from 2016, 3 training years for the hazard models); and the rows of the same firm are not independent, so the p values and intervals are too optimistic.
+- **Further work to improve**: feed the hazard model with the Lasso or boosting information, add the macro data again once more years are available, and correct the slope of the predicted probabilities, not only their level.

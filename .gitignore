@@ -1,0 +1,17 @@
+# Course data and cached intermediate files (not redistributable, several GB)
+failures_data/
+data_processed/
+
+# Quarto / R
+/.quarto/
+*_files/
+*.html
+!docs/index.html
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# OS
+.DS_Store
+Thumbs.db
